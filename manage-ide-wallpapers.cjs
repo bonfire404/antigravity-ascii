@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const vm = require('vm');
+const os = require('os');
 const { execFileSync } = require('child_process');
 
 const ROOT = __dirname;
@@ -15,6 +16,8 @@ const MARKER_START = '<!-- BEGIN AGY IDE ASCII WALLPAPERS -->';
 const MARKER_END = '<!-- END AGY IDE ASCII WALLPAPERS -->';
 const TASK_NAME = 'AntigravityIDE_AsciiWallpapers_Ensure';
 const STARTUP_VBS_NAME = 'Antigravity-ASCII-Wallpapers-Ensure.vbs';
+const LINUX_AUTOSTART_NAME = 'antigravity-ide-ascii-wallpapers.desktop';
+const SYSTEMD_UNIT_NAME = 'antigravity-ide-ascii-wallpapers';
 const PAYLOAD_FILES = [
   'manage-ide-wallpapers.cjs',
   'ide-ascii-wallpapers.js',
@@ -22,9 +25,26 @@ const PAYLOAD_FILES = [
   'ascii-wallpapers.js'
 ];
 
-function getAppDataPayloadDir() {
+function isChromeOsLinux() {
+  if (process.platform !== 'linux') return false;
+  try {
+    return (
+      fs.existsSync('/dev/.cros_milestone') ||
+      fs.existsSync('/etc/apt/sources.list.d/cros.list') ||
+      Boolean(process.env.SOMMELIER_VERSION)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getPayloadDir() {
   if (process.platform === 'win32' && process.env.APPDATA) {
     return path.join(process.env.APPDATA, 'Antigravity IDE', 'ascii-wallpapers');
+  }
+  if (process.platform === 'linux') {
+    const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+    return path.join(xdg, 'antigravity-ide-ascii-wallpapers');
   }
   return '';
 }
@@ -44,6 +64,42 @@ function getStartupVbsPath() {
   return '';
 }
 
+function getLinuxAutostartPath() {
+  if (process.platform !== 'linux') return '';
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  return path.join(xdg, 'autostart', LINUX_AUTOSTART_NAME);
+}
+
+function getSystemdUserDir() {
+  if (process.platform !== 'linux') return '';
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  return path.join(xdg, 'systemd', 'user');
+}
+
+function findBinWorkbenchDirs(relDir) {
+  const found = [];
+  if (process.platform !== 'linux' || !process.env.PATH) return found;
+  const binNames = ['antigravity-ide', 'antigravity'];
+  for (const dir of process.env.PATH.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of binNames) {
+      const candidate = path.join(dir, name);
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        const real = fs.realpathSync(candidate);
+        let cur = path.dirname(real);
+        for (let depth = 0; depth < 4; depth++) {
+          found.push(path.join(cur, relDir));
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      } catch {}
+    }
+  }
+  return found;
+}
+
 function resolveWorkbenchDir(customArg) {
   const custom = customArg || process.argv[3] || process.env.ANTIGRAVITY_IDE_PATH;
   const relDir = path.join('resources', 'app', 'out', 'vs', 'code', 'electron-browser', 'workbench');
@@ -53,27 +109,55 @@ function resolveWorkbenchDir(customArg) {
     if (fs.existsSync(p) && fs.statSync(p).isFile()) return path.dirname(p);
     const nested = path.join(p, relDir);
     if (fs.existsSync(nested)) return nested;
+    const macNested = path.join(p, 'Contents', 'Resources', 'app', 'out', 'vs', 'code', 'electron-browser', 'workbench');
+    if (fs.existsSync(macNested)) return macNested;
     return p;
   }
 
   const candidates = [];
   if (process.platform === 'win32') {
-    if (process.env.LOCALAPPDATA) {
-      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Antigravity IDE', relDir));
-      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Antigravity', relDir));
-    }
-    if (process.env.ProgramFiles) {
-      candidates.push(path.join(process.env.ProgramFiles, 'Antigravity IDE', relDir));
-      candidates.push(path.join(process.env.ProgramFiles, 'Antigravity', relDir));
+    const bases = [
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'),
+      process.env.ProgramFiles,
+      process.env.ProgramW6432,
+      process.env['ProgramFiles(x86)']
+    ].filter(Boolean);
+    const names = ['Antigravity IDE', 'Antigravity', 'antigravity-ide', 'antigravity'];
+    for (const base of bases) {
+      for (const name of names) {
+        candidates.push(path.join(base, name, relDir));
+      }
     }
   } else if (process.platform === 'darwin') {
     candidates.push('/Applications/Antigravity IDE.app/Contents/Resources/app/out/vs/code/electron-browser/workbench');
+    candidates.push(path.join(os.homedir(), 'Applications', 'Antigravity IDE.app', 'Contents', 'Resources', 'app', 'out', 'vs', 'code', 'electron-browser', 'workbench'));
   } else {
-    candidates.push('/opt/Antigravity IDE/resources/app/out/vs/code/electron-browser/workbench');
-    candidates.push('/usr/share/antigravity-ide/resources/app/out/vs/code/electron-browser/workbench');
+    const home = os.homedir();
+    const bases = [
+      '/opt',
+      '/usr/share',
+      '/usr/lib',
+      path.join(home, '.local', 'share'),
+      path.join(home, 'Applications')
+    ];
+    const names = ['Antigravity IDE', 'antigravity-ide', 'Antigravity', 'antigravity'];
+    for (const base of bases) {
+      for (const name of names) {
+        candidates.push(path.join(base, name, relDir));
+      }
+    }
+    candidates.push(...findBinWorkbenchDirs(relDir));
   }
 
-  return candidates.find(c => fs.existsSync(path.join(c, 'workbench.html'))) || candidates[0] || '';
+  const seen = new Set();
+  const unique = candidates.filter(c => {
+    const k = process.platform === 'win32' ? c.toLowerCase() : c;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+
+  return unique.find(c => fs.existsSync(path.join(c, 'workbench.html'))) || unique[0] || '';
 }
 
 function extractThemesSource(asciiWallpapersSrc) {
@@ -172,86 +256,176 @@ function isScheduledTaskInstalled() {
   }
 }
 
-function setupAutoReinstall() {
-  if (process.platform !== 'win32') return;
-  const payloadDir = getAppDataPayloadDir();
-  const startupVbs = getStartupVbsPath();
-  if (!payloadDir) return;
-
+function copyPayloadFiles(payloadDir) {
   fs.mkdirSync(payloadDir, { recursive: true });
-
-  // Copy self-contained payload to %APPDATA% so auto-reinstall works even if repo folder moves
-  const normRoot = path.resolve(ROOT).toLowerCase();
-  const normPayload = path.resolve(payloadDir).toLowerCase();
+  const normRoot = process.platform === 'win32' ? path.resolve(ROOT).toLowerCase() : path.resolve(ROOT);
+  const normPayload = process.platform === 'win32' ? path.resolve(payloadDir).toLowerCase() : path.resolve(payloadDir);
   if (normRoot !== normPayload) {
     for (const file of PAYLOAD_FILES) {
       fs.copyFileSync(path.join(ROOT, file), path.join(payloadDir, file));
     }
   }
+}
+
+function isSystemdTimerEnabled() {
+  if (process.platform !== 'linux') return false;
+  try {
+    execFileSync('systemctl', ['--user', 'is-enabled', `${SYSTEMD_UNIT_NAME}.timer`], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function setupAutoReinstall() {
+  const payloadDir = getPayloadDir();
+  if (!payloadDir) return;
+  copyPayloadFiles(payloadDir);
 
   const nodeExe = process.execPath;
   const targetScript = path.join(payloadDir, 'manage-ide-wallpapers.cjs');
-  const vbsEscape = s => String(s).replace(/"/g, '""');
-  const vbsContent = [
-    "' Silent 0-RAM one-shot updater check for Antigravity IDE ASCII Wallpapers",
-    'Dim sh',
-    'Set sh = CreateObject("WScript.Shell")',
-    `sh.Run """${vbsEscape(nodeExe)}"" ""${vbsEscape(targetScript)}"" ensure", 0, False`,
-    'Set sh = Nothing'
-  ].join('\r\n') + '\r\n';
 
-  const payloadVbs = path.join(payloadDir, 'run-silent.vbs');
-  fs.writeFileSync(payloadVbs, vbsContent, 'utf8');
+  if (process.platform === 'win32') {
+    const startupVbs = getStartupVbsPath();
+    const vbsEscape = s => String(s).replace(/"/g, '""');
+    const vbsContent = [
+      "' Silent 0-RAM one-shot updater check for Antigravity IDE ASCII Wallpapers",
+      'Dim sh',
+      'Set sh = CreateObject("WScript.Shell")',
+      `sh.Run """${vbsEscape(nodeExe)}"" ""${vbsEscape(targetScript)}"" ensure", 0, False`,
+      'Set sh = Nothing'
+    ].join('\r\n') + '\r\n';
 
-  // 1. Per-user Startup VBS (runs silently at Windows sign-in with zero elevation required)
-  if (startupVbs && fs.existsSync(path.dirname(startupVbs))) {
-    fs.writeFileSync(startupVbs, vbsContent, 'utf8');
+    const payloadVbs = path.join(payloadDir, 'run-silent.vbs');
+    fs.writeFileSync(payloadVbs, vbsContent, 'utf8');
+
+    // 1. Per-user Startup VBS (works on Windows x64, x86, ARM64 without admin)
+    if (startupVbs && fs.existsSync(path.dirname(startupVbs))) {
+      fs.writeFileSync(startupVbs, vbsContent, 'utf8');
+    }
+
+    // 2. Periodic one-shot Windows Scheduled Task (checks every 2 hours in ~15ms, 0 persistent RAM)
+    try {
+      execFileSync(
+        'schtasks.exe',
+        [
+          '/Create',
+          '/TN', TASK_NAME,
+          '/SC', 'HOURLY',
+          '/MO', '2',
+          '/TR', `wscript.exe //B //Nologo "${payloadVbs}"`,
+          '/F'
+        ],
+        { stdio: 'ignore' }
+      );
+    } catch {
+      console.warn('Note: Periodic scheduled task skipped (Startup folder hook is active).');
+    }
+    return;
   }
 
-  // 2. Periodic one-shot Windows Scheduled Task (checks every 2 hours in ~15ms, 0 persistent RAM)
-  try {
-    execFileSync(
-      'schtasks.exe',
-      [
-        '/Create',
-        '/TN', TASK_NAME,
-        '/SC', 'HOURLY',
-        '/MO', '2',
-        '/TR', `wscript.exe //B //Nologo "${payloadVbs}"`,
-        '/F'
-      ],
-      { stdio: 'ignore' }
-    );
-  } catch (e) {
-    console.warn('Note: Periodic scheduled task skipped (Startup folder hook is active).');
+  if (process.platform === 'linux') {
+    const esc = s => String(s).replace(/(["\\])/g, '\\$1');
+    const execLine = `"${esc(nodeExe)}" "${esc(targetScript)}" ensure`;
+
+    // 1. XDG Autostart entry (works on Linux desktops & ChromeOS Crostini)
+    const autostartPath = getLinuxAutostartPath();
+    try {
+      fs.mkdirSync(path.dirname(autostartPath), { recursive: true });
+      const desktop = [
+        '[Desktop Entry]',
+        'Type=Application',
+        'Name=Antigravity IDE ASCII Wallpapers Check',
+        `Exec=${execLine}`,
+        'Hidden=false',
+        'NoDisplay=true',
+        'X-GNOME-Autostart-enabled=true'
+      ].join('\n') + '\n';
+      fs.writeFileSync(autostartPath, desktop, 'utf8');
+    } catch {}
+
+    // 2. Optional systemd --user one-shot timer (every 2h, 0 persistent RAM)
+    const systemdDir = getSystemdUserDir();
+    try {
+      fs.mkdirSync(systemdDir, { recursive: true });
+      const service = [
+        '[Unit]',
+        'Description=Ensure Antigravity IDE ASCII Wallpapers remain installed',
+        '',
+        '[Service]',
+        'Type=oneshot',
+        `ExecStart=${execLine}`
+      ].join('\n') + '\n';
+      const timer = [
+        '[Unit]',
+        'Description=Check Antigravity IDE ASCII Wallpapers every 2 hours',
+        '',
+        '[Timer]',
+        'OnBootSec=2min',
+        'OnUnitActiveSec=2h',
+        'Persistent=true',
+        '',
+        '[Install]',
+        'WantedBy=timers.target'
+      ].join('\n') + '\n';
+      fs.writeFileSync(path.join(systemdDir, `${SYSTEMD_UNIT_NAME}.service`), service, 'utf8');
+      fs.writeFileSync(path.join(systemdDir, `${SYSTEMD_UNIT_NAME}.timer`), timer, 'utf8');
+      execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
+      execFileSync('systemctl', ['--user', 'enable', '--now', `${SYSTEMD_UNIT_NAME}.timer`], { stdio: 'ignore' });
+    } catch {
+      // Container without systemd user session (XDG autostart remains active)
+    }
   }
 }
 
 function removeAutoReinstall() {
-  if (process.platform !== 'win32') return;
-  if (isScheduledTaskInstalled()) {
-    try {
-      execFileSync('schtasks.exe', ['/Delete', '/TN', TASK_NAME, '/F'], { stdio: 'ignore' });
-      console.log(`Removed scheduled task: ${TASK_NAME}`);
-    } catch {}
+  if (process.platform === 'win32') {
+    if (isScheduledTaskInstalled()) {
+      try {
+        execFileSync('schtasks.exe', ['/Delete', '/TN', TASK_NAME, '/F'], { stdio: 'ignore' });
+        console.log(`Removed scheduled task: ${TASK_NAME}`);
+      } catch {}
+    }
+
+    const startupVbs = getStartupVbsPath();
+    if (startupVbs && fs.existsSync(startupVbs)) {
+      try {
+        fs.unlinkSync(startupVbs);
+        console.log(`Removed startup hook:   ${startupVbs}`);
+      } catch {}
+    }
   }
 
-  const startupVbs = getStartupVbsPath();
-  if (startupVbs && fs.existsSync(startupVbs)) {
+  if (process.platform === 'linux') {
+    const autostartPath = getLinuxAutostartPath();
+    if (autostartPath && fs.existsSync(autostartPath)) {
+      try {
+        fs.unlinkSync(autostartPath);
+        console.log(`Removed autostart hook: ${autostartPath}`);
+      } catch {}
+    }
+
+    const systemdDir = getSystemdUserDir();
     try {
-      fs.unlinkSync(startupVbs);
-      console.log(`Removed startup hook:   ${startupVbs}`);
+      execFileSync('systemctl', ['--user', 'disable', '--now', `${SYSTEMD_UNIT_NAME}.timer`], { stdio: 'ignore' });
     } catch {}
+    for (const ext of ['.service', '.timer']) {
+      const unitPath = systemdDir ? path.join(systemdDir, `${SYSTEMD_UNIT_NAME}${ext}`) : '';
+      if (unitPath && fs.existsSync(unitPath)) {
+        try { fs.unlinkSync(unitPath); } catch {}
+      }
+    }
+    try { execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' }); } catch {}
   }
 
-  const payloadDir = getAppDataPayloadDir();
+  const payloadDir = getPayloadDir();
   if (payloadDir && fs.existsSync(payloadDir)) {
-    const normRoot = path.resolve(ROOT).toLowerCase();
-    const normPayload = path.resolve(payloadDir).toLowerCase();
+    const normRoot = process.platform === 'win32' ? path.resolve(ROOT).toLowerCase() : path.resolve(ROOT);
+    const normPayload = process.platform === 'win32' ? path.resolve(payloadDir).toLowerCase() : path.resolve(payloadDir);
     if (normRoot !== normPayload) {
       try {
         fs.rmSync(payloadDir, { recursive: true, force: true });
-        console.log(`Removed AppData copy:   ${payloadDir}`);
+        console.log(`Removed payload copy:   ${payloadDir}`);
       } catch {}
     }
   }
@@ -312,15 +486,24 @@ function main() {
 
   if (action === 'ensure') {
     // Fast <20ms exit if already patched; only re-patches if an Antigravity IDE update wiped workbench.html
-    if (isFullyPatched(workbenchDir, htmlFiles)) return;
-    patchIdeFiles(workbenchDir, htmlFiles, true);
+    try {
+      if (isFullyPatched(workbenchDir, htmlFiles)) return;
+      patchIdeFiles(workbenchDir, htmlFiles, true);
+    } catch {
+      process.exit(0);
+    }
     return;
   }
 
   if (action === 'status') {
     const bundles = findBundleFiles(workbenchDir);
     const startupVbs = getStartupVbsPath();
-    const payloadDir = getAppDataPayloadDir();
+    const autostartPath = getLinuxAutostartPath();
+    const payloadDir = getPayloadDir();
+    const platformLabel = isChromeOsLinux()
+      ? `linux / ChromeOS Crostini (${process.arch})`
+      : `${process.platform} (${process.arch})`;
+    console.log(`Platform:      ${platformLabel}`);
     console.log(`Directory:     ${workbenchDir}`);
     console.log(`Bundles:       ${bundles.length ? bundles.map(b => path.basename(b)).join(', ') : 'none'}`);
     for (const f of htmlFiles) {
@@ -329,20 +512,35 @@ function main() {
       console.log(`- ${path.basename(f)}: patched=${html.includes(MARKER_START) ? 'yes' : 'no'}, backup=${fs.existsSync(bk) ? 'yes' : 'no'}`);
     }
     console.log(`Auto-Reinstall:`);
-    console.log(`- AppData copy:   ${payloadDir && fs.existsSync(payloadDir) ? 'present (' + payloadDir + ')' : 'none'}`);
-    console.log(`- Startup hook:   ${startupVbs && fs.existsSync(startupVbs) ? 'enabled' : 'disabled'}`);
-    console.log(`- Scheduled task: ${isScheduledTaskInstalled() ? 'enabled (' + TASK_NAME + ', every 2h one-shot)' : 'disabled'}`);
+    console.log(`- Payload copy:   ${payloadDir && fs.existsSync(payloadDir) ? 'present (' + payloadDir + ')' : 'none'}`);
+    if (process.platform === 'win32') {
+      console.log(`- Startup hook:   ${startupVbs && fs.existsSync(startupVbs) ? 'enabled' : 'disabled'}`);
+      console.log(`- Scheduled task: ${isScheduledTaskInstalled() ? 'enabled (' + TASK_NAME + ', every 2h one-shot)' : 'disabled'}`);
+    } else if (process.platform === 'linux') {
+      console.log(`- XDG autostart:  ${autostartPath && fs.existsSync(autostartPath) ? 'enabled' : 'disabled'}`);
+      console.log(`- systemd timer:  ${isSystemdTimerEnabled() ? 'enabled (' + SYSTEMD_UNIT_NAME + '.timer, every 2h one-shot)' : 'disabled'}`);
+    }
     return;
   }
 
   if (action === 'verify') {
     const { bundle, bundleName, themeCount } = buildBundle();
+    console.log(`Platform:  ${process.platform} (${process.arch})`);
     console.log(`Directory: ${workbenchDir}`);
     console.log(`Bundle OK: ${bundleName} (${(bundle.length / 1024).toFixed(1)} KB, ${themeCount} themes, syntax & Trusted Types verified)`);
     return;
   }
 
   if (action === 'install') {
+    try {
+      fs.accessSync(workbenchDir, fs.constants.W_OK);
+    } catch {
+      const hint = process.platform === 'win32'
+        ? 'Re-run your terminal as Administrator if Antigravity IDE is in Program Files.'
+        : 'Re-run with sudo: sudo node manage-ide-wallpapers.cjs install';
+      console.error(`Permission denied writing to: ${workbenchDir}\n${hint}`);
+      process.exit(1);
+    }
     const { themeCount } = patchIdeFiles(workbenchDir, htmlFiles, false);
     setupAutoReinstall();
     console.log(`Installed ASCII Wallpapers for Antigravity IDE (${themeCount} themes + 0-RAM auto-reinstall active).`);
