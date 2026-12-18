@@ -164,6 +164,7 @@ Agent reactivity uses the running-agent count that Antigravity already sends fro
 ## Contributors
 
 - **[NoelDeinhammer](https://github.com/NoelDeinhammer)** (`SplxtSmly.`) — Contributed 50+ new backgrounds and theme categorization (including audio-reactive Equalizer, Acrylic Glass transparent theme, and Solar System themes), plus the `Alt+Shift+S` Settings panel with chat width, clean start screen, chat background fade, chat text size, Acrylic color tinting, and the left-edge hover conversation dial.
+- **[bonfire404](https://github.com/bonfire404)** — Added Antigravity IDE support (`ide-ascii-wallpapers.js` and `manage-ide-wallpapers.cjs`), bringing the ASCII wallpaper themes, Chat Panel tinting, low-RAM optimization, silent background mode (`Ctrl+Alt+W`), and update-safe auto-reinstall to the VS Code-based Antigravity IDE.
 
 ## License
 
